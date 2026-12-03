@@ -3,9 +3,14 @@
 #include <system_error>
 #include <iterator>
 #include <expected>
+#include <cstring>
 #include <memory>
+#include <cstdio>
+#include <string>
 #include <print>
 #include <span>
+#include <bit>
+
 
 #ifdef __ARM_NEON
 #include <arm_neon.h>
@@ -25,24 +30,52 @@ inline std::uint64_t newline_mask64(const std::uint8_t* p) {
     return vgetq_lane_u64(vreinterpretq_u64_u8(s), 0);
 }
 
-#elif __AVX__
-#include <avx>
+#elif __AVX2__
+#include <immintrin.h>
+#include <cstdint>
+
+inline std::uint64_t newline_mask64(const std::uint8_t* p) {
+    const __m256i nl = _mm256_set1_epi8('\n');
+
+    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 0));
+    const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32));
+
+    const __m256i c0 = _mm256_cmpeq_epi8(v0, nl);
+    const __m256i c1 = _mm256_cmpeq_epi8(v1, nl);
+
+    const std::uint32_t m0 = static_cast<std::uint32_t>(_mm256_movemask_epi8(c0));
+    const std::uint32_t m1 = static_cast<std::uint32_t>(_mm256_movemask_epi8(c1));
+
+    return static_cast<std::uint64_t>(m0) | (static_cast<std::uint64_t>(m1) << 32);
+}
 
 #else
+#include <cstdint>
 
+inline std::uint64_t newline_mask64(const std::uint8_t* p) {
+    std::uint64_t mask = 0;
 
+    for (int i = 0; i < 64; ++i) {
+        if (p[i] == '\n') {
+            mask |= std::uint64_t{1} << i;
+        }
+    }
+
+    return mask;
+}
 
 #endif
 
+
 struct file_deleter {
-    void operator()(std::FILE* f) { std::fclose(f); }
+    void operator()(std::FILE* f) const noexcept { std::fclose(f); }
 };
 
 class ChunkedReader {
     using file_ptr = std::unique_ptr<std::FILE, file_deleter>;
     using line_type = std::span<unsigned char>;
 
-    static const std::size_t BUFFER_SIZE = 1024 * 1024 * 10;
+    static constexpr std::size_t BUFFER_SIZE = 1024 * 1024 * 10;
 
 public:
     class iterator {
@@ -97,6 +130,12 @@ public:
     }
 
     void advance() noexcept {
+        if (mask_ > 0) [[likely]] {
+            pop_line();
+            return;
+        }
+
+        if (block_ < data_end_) block_ += 64;
         read_line();
     }
 
@@ -111,28 +150,20 @@ public:
 private:
     explicit ChunkedReader(file_ptr&& f)
         : file_(std::move(f)), buffer_(std::make_unique<unsigned char[]>(BUFFER_SIZE + 64)),
-        crnt_(buffer_.get()), data_end_(buffer_.get()) {}
+        crnt_(buffer_.get()), data_end_(buffer_.get()), block_(buffer_.get()), mask_(0) {}
 
     void read_line() {
         while (!done_) {
-            //auto start = crnt_;
-            //auto nl = static_cast<unsigned char*>(std::memchr(start, '\n', data_end_ - start));
-
-            //if (mask > 0) [[likely]] {
-            //    current_line_ = std::span<unsigned char>(start, nl - start);
-            //    crnt_ = nl+1;
-            //    return;
-            //}
-
-            for (auto block = crnt_; block < data_end_; block += 64) {
-                auto mask = newline_mask64(block);
-                auto valid = data_end_ - block;
-                if (valid < 64) mask &= (std::uint64_t{1} << valid) - 1; // drop bytes past data_end_
+            // scan blocks until either newline found or data_end_ reached
+            for (; block_ < data_end_; block_ += 64) {
+                auto mask = newline_mask64(block_);
+                auto valid = data_end_ - block_;
+                if (valid < 64) mask &= (std::uint64_t{1} << valid) - 1;
 
                 if (mask) [[likely]] {
-                    auto nl = block + std::countr_zero(mask);
-                    current_line_ = std::span<unsigned char>(crnt_, nl);
-                    crnt_ = nl + 1;
+                    mask_ = mask;
+
+                    pop_line();
                     return;
                 }
             }
@@ -171,16 +202,26 @@ private:
                 if (n < BUFFER_SIZE - rest) { eof_ = true; }
 
                 data_end_ = buffer_.get() + rest + n;
+                block_ = buffer_.get();
                 crnt_ = buffer_.get();
+                mask_ = 0;
             }
         }
+    }
+
+    void pop_line() noexcept {
+        auto nl = block_ + std::countr_zero(mask_);
+        current_line_ = std::span<unsigned char>(crnt_, nl);
+        crnt_ = nl + 1;
+        mask_ &= mask_ - 1;
     }
 
     file_ptr file_;
     std::unique_ptr<unsigned char[]> buffer_;
 
-    unsigned char *crnt_, *data_end_;
+    unsigned char *crnt_, *data_end_, *block_;
     bool eof_ = false, done_ = false;
 
     line_type current_line_;
+    uint64_t mask_;
 };
